@@ -237,65 +237,144 @@ def _instagram_resolve_cookies():
         return None
 
 
-async def resolve_instagram_share_link(url: str, client=None) -> Optional[str]:
-    """Resolve an instagram.com/share/<code> link to its canonical URL.
+# Link-preview crawler User-Agents for share-link resolution. Instagram
+# often serves preview crawlers (the fetchers Facebook/Telegram use to
+# build link previews) a redirect or an og:url page without a login
+# wall, even from datacenter IPs where a browser UA with dead cookies
+# gets walled. Tried without cookies, after the cookie attempt.
+_INSTAGRAM_CRAWLER_HEADERS = (
+    ("facebookexternalhit", {
+        "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+        "Accept-Language": "en-US,en;q=0.9",
+    }),
+    ("TelegramBot", {
+        "User-Agent": "TelegramBot (like TwitterBot)",
+        "Accept-Language": "en-US,en;q=0.9",
+    }),
+)
 
-    HEAD first (follow_redirects=True, max 5 redirects, 10s timeout), GET
-    fallback when HEAD fails or is refused. The request carries
-    INSTAGRAM_COOKIES when configured, so Instagram serves the real post
-    instead of a login wall, and goes through the Instagram proxy when one
-    is configured. Returns the sanitized canonical /p/ or /reel/ URL, or
-    None on ANY failure: not a share link, network error, login/challenge
-    wall, non-canonical or non-Instagram redirect target. Never raises.
-    Only the normalized share URL and the sanitized canonical URL are
-    logged, never query parameters or cookie values.
-    `client` is an injectable httpx-like client for tests; when omitted a
-    real httpx.AsyncClient is created and closed here.
+# Embed-fix proxy hosts that may resolve /share/<code> server-side (the
+# same hosts fetch_instagram_via_embed_proxy uses for canonical links).
+_INSTAGRAM_SHARE_PROXY_HOSTS = ("www.ddinstagram.com", "instagramez.com")
+
+_INSTAGRAM_OG_URL_RE = re.compile(
+    r'<meta[^>]+property=["\']og:url["\'][^>]*content=["\']([^"\']+)["\']'
+    r'|<meta[^>]+content=["\']([^"\']+)["\'][^>]*property=["\']og:url["\']'
+    r'|<link[^>]+rel=["\']canonical["\'][^>]*href=["\']([^"\']+)["\']'
+    r'|<link[^>]+href=["\']([^"\']+)["\'][^>]*rel=["\']canonical["\']',
+    re.IGNORECASE,
+)
+
+
+def _instagram_canonical_from_html(body: str) -> Optional[str]:
+    """Canonical post/reel URL from og:url / canonical tags, or None.
+
+    Preview-crawler responses often carry the real post URL in og:url
+    even when the fetch itself does not redirect there. Candidates go
+    through the same anchored validation as redirect targets, so a
+    login wall's next= param or a non-Instagram og:url never counts.
     """
-    share_url = extract_instagram_share_url(url or "")
-    if not share_url:
+    if not body:
         return None
-    own_client = client is None
+    for m in _INSTAGRAM_OG_URL_RE.finditer(body[:200_000]):
+        candidate = next((g for g in m.groups() if g), None)
+        if candidate:
+            canonical = _instagram_canonical_from_resolved(
+                html.unescape(candidate.strip())
+            )
+            if canonical:
+                return canonical
+    return None
+
+
+def _instagram_canonical_from_proxy_url(final_url: str) -> Optional[str]:
+    """Canonical URL from an embed-proxy redirect target, or None.
+
+    ddinstagram/instagramez mirror the post path (/<kind>/<code>/), so a
+    share link they resolve lands on their host with the real shortcode
+    in the path; rebuild the instagram.com URL from kind + code. Only
+    the two known proxy hosts are accepted.
+    """
+    try:
+        parsed = urlparse(final_url)
+    except Exception:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if (parsed.hostname or "").lower() not in _INSTAGRAM_SHARE_PROXY_HOSTS:
+        return None
+    m = _INSTAGRAM_CANONICAL_PATH.match(parsed.path or "")
+    if not m:
+        return None
+    user = (m.group("user") or "").lower()
+    if user and user in _INSTAGRAM_RESERVED_PATH_SEGMENTS:
+        return None
+    kind = "reel" if m.group("kind").lower() in ("reel", "reels") else "p"
+    return f"https://www.instagram.com/{kind}/{m.group('code')}/"
+
+
+async def _instagram_share_resolve_attempt(
+    fetch_url, headers, use_cookies, timeout, head_first, injected_client
+) -> Optional[str]:
+    """One share-link resolution attempt; canonical URL or None.
+
+    HEAD first when asked (the cookie attempt, matching the original
+    resolver), then GET. A response counts when its final URL is a
+    canonical post/reel (on instagram.com, or mirrored on an embed
+    proxy host), or when its HTML carries a canonical og:url. Never
+    raises; never logs cookie values or query parameters.
+    """
+    own_client = injected_client is None
+    client = injected_client
     try:
         if own_client:
             client_kwargs = {
-                "timeout": 10.0,
+                "timeout": timeout,
                 "follow_redirects": True,
                 "max_redirects": 5,
-                "headers": _INSTAGRAM_RESOLVE_HEADERS,
-                "cookies": _instagram_resolve_cookies(),
+                "headers": headers,
             }
-            proxy = get_instagram_proxy()
-            if proxy:
-                client_kwargs["proxy"] = proxy
+            if use_cookies:
+                client_kwargs["cookies"] = _instagram_resolve_cookies()
+            # The Instagram egress proxy only applies to instagram.com
+            # fetches, not to the embed-proxy hosts.
+            if (urlparse(fetch_url).hostname or "").endswith("instagram.com"):
+                proxy = get_instagram_proxy()
+                if proxy:
+                    client_kwargs["proxy"] = proxy
             client = httpx.AsyncClient(**client_kwargs)
-        final_url = None
-        try:
-            resp = await client.head(share_url)
-            if 200 <= resp.status_code < 400:
-                final_url = str(resp.url)
-        except Exception:
-            final_url = None
-        if final_url is None:
+        if head_first:
             try:
-                resp = await client.get(share_url)
-                if 200 <= resp.status_code < 400:
-                    final_url = str(resp.url)
+                head_resp = await client.head(fetch_url, headers=headers)
+                if 200 <= head_resp.status_code < 400:
+                    canonical = _instagram_canonical_from_resolved(
+                        str(head_resp.url)
+                    )
+                    if canonical:
+                        return canonical
+                    # Non-canonical landing (login wall): fall through
+                    # to GET, whose HTML may still carry og:url.
             except Exception:
-                return None
-        if not final_url:
+                pass
+        try:
+            resp = await client.get(fetch_url, headers=headers)
+        except Exception:
             return None
+        if not (200 <= resp.status_code < 400):
+            return None
+        final_url = str(resp.url)
         canonical = _instagram_canonical_from_resolved(final_url)
         if canonical:
-            logger.info(f"Resolved Instagram share link {share_url} to {canonical}")
             return canonical
-        logger.info(
-            f"Instagram share link {share_url} did not resolve to a post/reel "
-            "(login wall, private/expired link, or non-post redirect)."
-        )
-        return None
-    except Exception as e:
-        logger.warning(f"Failed to resolve Instagram share link {share_url}: {type(e).__name__}")
+        canonical = _instagram_canonical_from_proxy_url(final_url)
+        if canonical:
+            return canonical
+        try:
+            body = resp.text
+        except Exception:
+            body = ""
+        return _instagram_canonical_from_html(body)
+    except Exception:
         return None
     finally:
         if own_client and client is not None:
@@ -304,6 +383,69 @@ async def resolve_instagram_share_link(url: str, client=None) -> Optional[str]:
             except Exception:
                 pass
 
+
+async def resolve_instagram_share_link(url: str, client=None) -> Optional[str]:
+    """Resolve an instagram.com/share/<code> link to its canonical URL.
+
+    Attempts, in order, stopping at the first that yields a canonical
+    /p/ or /reel/ URL:
+      1. Browser UA with INSTAGRAM_COOKIES attached (HEAD, then GET) —
+         with a live session Instagram serves the real post redirect.
+      2. Link-preview crawler UAs (facebookexternalhit, TelegramBot),
+         no cookies — preview fetchers often get the redirect or an
+         og:url page without a login wall, so this leg can succeed
+         even when the session cookies are dead.
+      3. Embed-fix proxies (ddinstagram, instagramez) handed the
+         /share/<code> path — they may resolve it server-side and
+         redirect to their mirror of the post path.
+    Returns the sanitized canonical URL, or None on ANY failure: not a
+    share link, network errors, login/challenge walls on every leg,
+    private/expired links, non-canonical targets. Never raises. Only
+    the normalized share URL, the sanitized canonical URL and the
+    winning attempt's label are logged, never query parameters or
+    cookie values. `client` is an injectable httpx-like client for
+    tests (reused for every attempt, headers passed per request);
+    when omitted a real httpx.AsyncClient is created per attempt.
+    """
+    share_url = extract_instagram_share_url(url or "")
+    if not share_url:
+        return None
+    share_code = share_url.rstrip("/").rsplit("/", 1)[-1]
+
+    # (label, fetch_url, headers, use_cookies, timeout, head_first)
+    attempts = [
+        ("cookies", share_url, _INSTAGRAM_RESOLVE_HEADERS, True, 10.0, True),
+    ]
+    for name, headers in _INSTAGRAM_CRAWLER_HEADERS:
+        attempts.append(
+            (f"crawler:{name}", share_url, headers, False, 6.0, False)
+        )
+    for host in _INSTAGRAM_SHARE_PROXY_HOSTS:
+        attempts.append((
+            f"proxy:{host}",
+            f"https://{host}/share/{share_code}/",
+            _INSTAGRAM_RESOLVE_HEADERS,
+            False,
+            6.0,
+            False,
+        ))
+
+    for label, fetch_url, headers, use_cookies, timeout, head_first in attempts:
+        canonical = await _instagram_share_resolve_attempt(
+            fetch_url, headers, use_cookies, timeout, head_first, client
+        )
+        if canonical:
+            logger.info(
+                f"Resolved Instagram share link {share_url} to {canonical} "
+                f"via {label}"
+            )
+            return canonical
+    logger.info(
+        f"Instagram share link {share_url} did not resolve to a post/reel "
+        "(login wall, private/expired link, or non-post redirect; "
+        "cookie, crawler and embed-proxy attempts all failed)."
+    )
+    return None
 
 # ─── Download Safety: SSRF / Path-Traversal / Size Guards ────────────────────
 # Direct user-supplied URLs used to be fetched with httpx follow_redirects=True
@@ -2162,10 +2304,11 @@ async def execute_instagram_download(target_message, url: str, context: ContextT
     A /share/<code> link (auto-download or a stored pending-download URL,
     both land here) is resolved to its canonical /p/ or /reel/ URL before
     anything treats it as a post, so the share code never reaches the
-    cache key, the embed proxy, or yt-dlp as a shortcode. If resolution
-    fails (login wall, expired/private link, network error), the curl-x
-    mirror gets a try with the share link directly; if that fails too the
-    user gets an honest error instead of silence.
+    cache key, the embed proxy, or yt-dlp as a shortcode. Resolution
+    tries cookies, then link-preview crawler UAs, then the embed-fix
+    proxies; if every leg fails the user gets an honest error instead
+    of silence. (curl-x rejects /share/ URLs outright — verified live
+    2026-12-11 — so it is not a fallback here.)
     """
     prefetched_data = None
     share_url = None
@@ -2187,35 +2330,18 @@ async def execute_instagram_download(target_message, url: str, context: ContextT
         if resolved_url:
             url = resolved_url
         else:
-            # Resolver hit a login wall or failed: curl-x takes public
-            # post URLs with no login, so give it the share link itself.
-            curlx_data = None
+            error_text = (
+                "I couldn't open that Instagram share link. It may be private or "
+                "expired, or Instagram blocked the request. Try sharing the direct "
+                "instagram.com/reel/ or instagram.com/p/ link instead."
+            )
+            logger.error(f"Instagram share link could not be resolved: {share_url}")
             try:
-                curlx_data = await _curlx_extract(share_url)
-            except Exception as cx_err:
-                logger.warning(f"curl-x share-link fallback error for {share_url}: {cx_err}")
-            if curlx_data and curlx_data.get('items'):
-                logger.info(f"Successfully extracted media via curl-x share-link fallback for {share_url}")
-                prefetched_data = curlx_data
-                # Adopt the canonical URL if curl-x reports one, so the
-                # caption link and cache key use the real shortcode.
-                if INSTAGRAM_URL_PATTERN.search(curlx_data.get('url') or ""):
-                    url = sanitize_instagram_url(curlx_data['url'])
-                else:
-                    url = share_url
-            else:
-                error_text = (
-                    "I couldn't open that Instagram share link. It may be private or "
-                    "expired, or Instagram blocked the request. Try sharing the direct "
-                    "instagram.com/reel/ or instagram.com/p/ link instead."
-                )
-                logger.error(f"Instagram share link could not be resolved or mirrored: {share_url}")
-                try:
-                    await status_msg.edit_text(fmt_error(error_text), parse_mode="HTML")
-                except Exception:
-                    pass
-                await send_media_error_dm(context, target_message, share_url, "Instagram", error_text)
-                return
+                await status_msg.edit_text(fmt_error(error_text), parse_mode="HTML")
+            except Exception:
+                pass
+            await send_media_error_dm(context, target_message, share_url, "Instagram", error_text)
+            return
     else:
         url = sanitize_instagram_url(url)
 

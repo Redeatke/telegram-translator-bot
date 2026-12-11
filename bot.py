@@ -88,7 +88,7 @@ from config import (
     TWITTER_URL_PATTERN,
     TWITCH_CLIP_PATTERN,
     TIKTOK_URL_PATTERN,
-    INSTAGRAM_URL_PATTERN,
+    INSTAGRAM_LINK_PATTERN,
     THREADS_URL_PATTERN,
     REDDIT_URL_PATTERN,
     LINKEDIN_URL_PATTERN,
@@ -3061,8 +3061,11 @@ def main() -> None:
         block=False
     ))
 
+    # INSTAGRAM_LINK_PATTERN (not INSTAGRAM_URL_PATTERN) so app /share/
+    # links reach the handler too; the canonical pattern stays
+    # shortcode-only for sanitize/cache/embed-proxy consumers.
     application.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND & filters.Regex(INSTAGRAM_URL_PATTERN),
+        filters.TEXT & ~filters.COMMAND & filters.Regex(INSTAGRAM_LINK_PATTERN),
         handle_instagram_message,
         block=False
     ))

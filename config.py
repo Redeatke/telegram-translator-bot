@@ -161,7 +161,7 @@ if _config_channel_id_raw:
         CONFIG_CHANNEL_ID = cid_int
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-3.5-flash-lite")
 
 # YouTube Data API v3 key (optional — enables reliable song search).
 # Without it, /song search uses yt-dlp ytsearch, which YouTube
@@ -857,6 +857,31 @@ TIKTOK_URL_PATTERN = re.compile(
 
 INSTAGRAM_URL_PATTERN = re.compile(
     r'(?:https?://)?(?:www\.)?instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)',
+    re.IGNORECASE
+)
+
+# Instagram app share links: instagram.com/share/<code>. The share code is
+# NOT a post shortcode, so this must stay a separate pattern. Widening
+# INSTAGRAM_URL_PATTERN to include /share/ would feed the share code to
+# sanitize_instagram_url, fetch_instagram_via_embed_proxy and
+# get_canonical_media_cache_key as if it were a shortcode. Share links are
+# resolved to their canonical /p/ or /reel/ URL first (see
+# resolve_instagram_share_link in downloaders.py); only then does the
+# existing Instagram flow see them. The lookbehind keeps lookalike hosts
+# (notinstagram.com/share/..., sub.instagram.com/share/...) unclaimed.
+INSTAGRAM_SHARE_URL_PATTERN = re.compile(
+    r'(?<![A-Za-z0-9_.-])(?:https?://)?(?:www\.|m\.)?instagram\.com/share/([A-Za-z0-9_-]+)',
+    re.IGNORECASE
+)
+
+# Handler-routing pattern only: canonical post/reel links plus share links.
+# It has no capture groups on purpose, so nothing can mistake a share code
+# for a shortcode. It claims exactly what handle_instagram_message claims
+# (canonical: bare/www host; share: bare/www/m host), so a message this
+# filter takes is never dropped by the handler.
+INSTAGRAM_LINK_PATTERN = re.compile(
+    r'(?:https?://)?(?:www\.)?instagram\.com/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+'
+    r'|(?<![A-Za-z0-9_.-])(?:https?://)?(?:www\.|m\.)?instagram\.com/share/[A-Za-z0-9_-]+',
     re.IGNORECASE
 )
 

@@ -68,6 +68,7 @@ from config import (
     TWITCH_CLIP_PATTERN,
     TIKTOK_URL_PATTERN,
     INSTAGRAM_URL_PATTERN,
+    INSTAGRAM_SHARE_URL_PATTERN,
     THREADS_URL_PATTERN,
     THREADS_CANONICAL_PATTERN,
     REDDIT_URL_PATTERN,
@@ -101,7 +102,13 @@ InstagramBaseIE._extract_product_media = _ig_extract_product_media_with_photos
 
 
 def sanitize_instagram_url(url: str) -> str:
-    """Normalize Instagram post/reel URL to a clean canonical format without tracking queries."""
+    """Normalize Instagram post/reel URL to a clean canonical format without tracking queries.
+
+    A /share/<code> link is returned as a normalized share link, never as
+    /p/<code>/: the share code is not a post shortcode. Share links must go
+    through resolve_instagram_share_link before this flow treats them as a
+    post (execute_instagram_download does that).
+    """
     if not url:
         return ""
     m = INSTAGRAM_URL_PATTERN.search(url.strip())
@@ -109,7 +116,193 @@ def sanitize_instagram_url(url: str) -> str:
         shortcode = m.group(1)
         post_type = "reel" if "/reel/" in url.lower() or "/reels/" in url.lower() else "p"
         return f"https://www.instagram.com/{post_type}/{shortcode}/"
+    share_url = extract_instagram_share_url(url)
+    if share_url:
+        return share_url
     return url.split("?")[0].split("#")[0]
+
+
+def extract_instagram_share_url(value: str) -> Optional[str]:
+    """Return the normalized share URL for an instagram.com/share/<code>
+    link found in `value`, or None.
+
+    The URL is rebuilt from the captured code on the real instagram.com
+    host, so query/tracking params are dropped and a lookalike host in the
+    input can never steer the resolver (or curl-x) anywhere else.
+    """
+    if not value:
+        return None
+    m = INSTAGRAM_SHARE_URL_PATTERN.search(value.strip())
+    if not m:
+        return None
+    return f"https://www.instagram.com/share/{m.group(1)}/"
+
+
+def find_instagram_link(text: str) -> Optional[str]:
+    """Return the first Instagram post/reel or share link in a message.
+
+    Canonical links come back as matched (execute_instagram_download
+    sanitizes them, as before); share links come back normalized via
+    extract_instagram_share_url. Profile/explore/login and other
+    instagram.com paths are not claimed.
+    """
+    if not text:
+        return None
+    canonical = INSTAGRAM_URL_PATTERN.search(text)
+    share = INSTAGRAM_SHARE_URL_PATTERN.search(text)
+    if canonical and (not share or canonical.start() <= share.start()):
+        return canonical.group(0)
+    if share:
+        return f"https://www.instagram.com/share/{share.group(1)}/"
+    return None
+
+
+# Browser User-Agent for share-link resolution (a real UA avoids bot-check
+# walls on the redirect hops, same as the LinkedIn short-link resolver).
+_INSTAGRAM_RESOLVE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+# First path segments that are never a username in a /<user>/reel/<code>/
+# redirect target.
+_INSTAGRAM_RESERVED_PATH_SEGMENTS = {
+    "accounts", "challenge", "direct", "explore", "reels", "share",
+    "stories", "tv", "p", "reel",
+}
+
+_INSTAGRAM_CANONICAL_PATH = re.compile(
+    r"^/(?:(?P<user>[A-Za-z0-9_.]+)/)?(?P<kind>p|reel|reels|tv)/(?P<code>[A-Za-z0-9_-]+)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _instagram_canonical_from_resolved(final_url: str) -> Optional[str]:
+    """Validate a share-link redirect target and return the sanitized
+    canonical post/reel URL, or None.
+
+    Only instagram.com hosts and /p/, /reel/, /reels/, /tv/ paths (with an
+    optional username prefix, which Instagram sometimes redirects to) are
+    accepted. Login/challenge pages, profiles, the home feed, another
+    /share/ hop, and non-Instagram hosts all return None. The path is
+    matched anchored, so a canonical-looking `next=` query param on a
+    login wall is never mistaken for a resolved post.
+    """
+    try:
+        parsed = urlparse(final_url)
+    except Exception:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if (parsed.hostname or "").lower() not in ("instagram.com", "www.instagram.com", "m.instagram.com"):
+        return None
+    m = _INSTAGRAM_CANONICAL_PATH.match(parsed.path or "")
+    if not m:
+        return None
+    user = (m.group("user") or "").lower()
+    if user and user in _INSTAGRAM_RESERVED_PATH_SEGMENTS:
+        return None
+    kind = "reel" if m.group("kind").lower() in ("reel", "reels") else "p"
+    return f"https://www.instagram.com/{kind}/{m.group('code')}/"
+
+
+def _instagram_resolve_cookies():
+    """Load INSTAGRAM_COOKIES_FILE as httpx cookies for share-link resolve.
+
+    Mirrors _linkedin_resolve_cookies: with cookies attached, Instagram
+    serves the real post redirect instead of a login wall. Returns an
+    httpx.Cookies object, or None when no usable cookies file exists.
+    Never logs cookie values (only sessionid present/MISSING, like the
+    config loader). Never raises.
+    """
+    path = INSTAGRAM_COOKIES_FILE
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        jar = http.cookiejar.MozillaCookieJar(path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        names = {c.name for c in jar}
+        if not names:
+            return None
+        logger.info(
+            "Instagram cookies attached to share-link resolve "
+            f"(sessionid={'present' if 'sessionid' in names else 'MISSING'})."
+        )
+        return httpx.Cookies(jar)
+    except Exception as e:
+        logger.warning(
+            "Could not load Instagram cookies for share-link resolve: "
+            f"{type(e).__name__}"
+        )
+        return None
+
+
+async def resolve_instagram_share_link(url: str, client=None) -> Optional[str]:
+    """Resolve an instagram.com/share/<code> link to its canonical URL.
+
+    HEAD first (follow_redirects=True, max 5 redirects, 10s timeout), GET
+    fallback when HEAD fails or is refused. The request carries
+    INSTAGRAM_COOKIES when configured, so Instagram serves the real post
+    instead of a login wall, and goes through the Instagram proxy when one
+    is configured. Returns the sanitized canonical /p/ or /reel/ URL, or
+    None on ANY failure: not a share link, network error, login/challenge
+    wall, non-canonical or non-Instagram redirect target. Never raises.
+    Only the normalized share URL and the sanitized canonical URL are
+    logged, never query parameters or cookie values.
+    `client` is an injectable httpx-like client for tests; when omitted a
+    real httpx.AsyncClient is created and closed here.
+    """
+    share_url = extract_instagram_share_url(url or "")
+    if not share_url:
+        return None
+    own_client = client is None
+    try:
+        if own_client:
+            client_kwargs = {
+                "timeout": 10.0,
+                "follow_redirects": True,
+                "max_redirects": 5,
+                "headers": _INSTAGRAM_RESOLVE_HEADERS,
+                "cookies": _instagram_resolve_cookies(),
+            }
+            proxy = get_instagram_proxy()
+            if proxy:
+                client_kwargs["proxy"] = proxy
+            client = httpx.AsyncClient(**client_kwargs)
+        final_url = None
+        try:
+            resp = await client.head(share_url)
+            if 200 <= resp.status_code < 400:
+                final_url = str(resp.url)
+        except Exception:
+            final_url = None
+        if final_url is None:
+            try:
+                resp = await client.get(share_url)
+                if 200 <= resp.status_code < 400:
+                    final_url = str(resp.url)
+            except Exception:
+                return None
+        if not final_url:
+            return None
+        canonical = _instagram_canonical_from_resolved(final_url)
+        if canonical:
+            logger.info(f"Resolved Instagram share link {share_url} to {canonical}")
+            return canonical
+        logger.info(
+            f"Instagram share link {share_url} did not resolve to a post/reel "
+            "(login wall, private/expired link, or non-post redirect)."
+        )
+        return None
+    except Exception as e:
+        logger.warning(f"Failed to resolve Instagram share link {share_url}: {type(e).__name__}")
+        return None
+    finally:
+        if own_client and client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
 # ─── Download Safety: SSRF / Path-Traversal / Size Guards ────────────────────
@@ -266,6 +459,13 @@ def get_canonical_media_cache_key(url: str, platform_name: str = "") -> Optional
     ig_match = INSTAGRAM_URL_PATTERN.search(url_str)
     if ig_match:
         return f"fid:ig:{ig_match.group(1)}"
+
+    # 1b. Instagram share link with no canonical URL yet: no cache key.
+    # The share code is not a shortcode, and keying the fallback below on
+    # the share URL would store/serve media under the share code. Callers
+    # resolve share links first, so the canonical shortcode keys the cache.
+    if INSTAGRAM_SHARE_URL_PATTERN.search(url_str):
+        return None
 
     # 2. TikTok: extract video or short ID
     tt_match = TIKTOK_URL_PATTERN.search(url_str)
@@ -1957,8 +2157,68 @@ async def fetch_instagram_via_embed_proxy(url: str) -> Optional[dict]:
 
 
 async def execute_instagram_download(target_message, url: str, context: ContextTypes.DEFAULT_TYPE, status_msg=None) -> None:
-    """Download and upload Instagram media, including photo-only and multi-item carousel posts."""
-    url = sanitize_instagram_url(url)
+    """Download and upload Instagram media, including photo-only and multi-item carousel posts.
+
+    A /share/<code> link (auto-download or a stored pending-download URL,
+    both land here) is resolved to its canonical /p/ or /reel/ URL before
+    anything treats it as a post, so the share code never reaches the
+    cache key, the embed proxy, or yt-dlp as a shortcode. If resolution
+    fails (login wall, expired/private link, network error), the curl-x
+    mirror gets a try with the share link directly; if that fails too the
+    user gets an honest error instead of silence.
+    """
+    prefetched_data = None
+    share_url = None
+    if not INSTAGRAM_URL_PATTERN.search(url or ""):
+        share_url = extract_instagram_share_url(url or "")
+
+    if share_url:
+        # Show progress before resolving: the cache check needs the
+        # canonical URL, which only exists after the redirect resolves.
+        if not status_msg:
+            status_msg = await target_message.reply_text("⏳ Downloading Instagram media...", reply_to_message_id=target_message.message_id)
+        else:
+            try:
+                await status_msg.edit_text("⏳ Downloading Instagram media...")
+            except Exception:
+                pass  # e.g. text is already identical to the current status message
+
+        resolved_url = await resolve_instagram_share_link(share_url)
+        if resolved_url:
+            url = resolved_url
+        else:
+            # Resolver hit a login wall or failed: curl-x takes public
+            # post URLs with no login, so give it the share link itself.
+            curlx_data = None
+            try:
+                curlx_data = await _curlx_extract(share_url)
+            except Exception as cx_err:
+                logger.warning(f"curl-x share-link fallback error for {share_url}: {cx_err}")
+            if curlx_data and curlx_data.get('items'):
+                logger.info(f"Successfully extracted media via curl-x share-link fallback for {share_url}")
+                prefetched_data = curlx_data
+                # Adopt the canonical URL if curl-x reports one, so the
+                # caption link and cache key use the real shortcode.
+                if INSTAGRAM_URL_PATTERN.search(curlx_data.get('url') or ""):
+                    url = sanitize_instagram_url(curlx_data['url'])
+                else:
+                    url = share_url
+            else:
+                error_text = (
+                    "I couldn't open that Instagram share link. It may be private or "
+                    "expired, or Instagram blocked the request. Try sharing the direct "
+                    "instagram.com/reel/ or instagram.com/p/ link instead."
+                )
+                logger.error(f"Instagram share link could not be resolved or mirrored: {share_url}")
+                try:
+                    await status_msg.edit_text(fmt_error(error_text), parse_mode="HTML")
+                except Exception:
+                    pass
+                await send_media_error_dm(context, target_message, share_url, "Instagram", error_text)
+                return
+    else:
+        url = sanitize_instagram_url(url)
+
     cache_key = get_canonical_media_cache_key(url, "Instagram")
     if cache_key:
         cached = url_media_cache.get(cache_key)
@@ -1967,7 +2227,7 @@ async def execute_instagram_download(target_message, url: str, context: ContextT
 
     if not status_msg:
         status_msg = await target_message.reply_text("⏳ Downloading Instagram media...", reply_to_message_id=target_message.message_id)
-    else:
+    elif not share_url:
         try:
             await status_msg.edit_text("⏳ Downloading Instagram media...")
         except Exception:
@@ -2023,10 +2283,14 @@ async def execute_instagram_download(target_message, url: str, context: ContextT
                         'uploader': info.get('channel') or info.get('uploader') or 'Instagram',
                     }
 
-            data = None
+            # prefetched_data is set only when an unresolved share link was
+            # already extracted via the curl-x fallback above; the normal
+            # yt-dlp / embed-proxy / curl-x chain is then skipped and the
+            # upload below runs on those items.
+            data = prefetched_data
             active_proxy = None
             max_attempts = 2
-            for attempt in range(max_attempts):
+            for attempt in range(max_attempts if data is None else 0):
                 active_proxy = get_instagram_proxy()
                 try:
                     data = await asyncio.wait_for(
@@ -2502,10 +2766,13 @@ async def handle_instagram_message(update: Update, context: ContextTypes.DEFAULT
         await update.message.reply_text(MAINTENANCE_NOTICE, parse_mode="HTML"); return
 
     text = update.message.text.strip()
-    match = INSTAGRAM_URL_PATTERN.search(text)
-    if not match: return
+    # Canonical /p//reel/ links and app /share/ links. A share link is
+    # stored/passed as the normalized share URL; execute_instagram_download
+    # resolves it to the canonical URL (including from the pending-download
+    # button), so the share code is never treated as a shortcode.
+    url = find_instagram_link(text)
+    if not url: return
     if should_skip_message(update.message): return
-    url = match.group(0)
 
     chat_id = update.effective_chat.id
     if not is_downloader_enabled(chat_id, "instagram"):

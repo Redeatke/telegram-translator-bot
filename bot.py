@@ -1487,6 +1487,84 @@ async def mystickers_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+async def leavechat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only: make the bot leave a group/channel by chat ID.
+
+    Usage: /leavechat <chat_id>  (group IDs are negative, supergroups
+    start with -100). Lets the owner remove the bot from a group they are
+    not a member of; BotFather's "allow groups" toggle only blocks new
+    adds, it never ejects the bot from existing groups. Silent for
+    non-admins so the command is not advertised.
+    """
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg:
+        return
+    if user.id not in ADMIN_USER_IDS:
+        return
+
+    args = context.args or []
+    chat_id = None
+    if len(args) == 1:
+        try:
+            chat_id = int(args[0])
+        except ValueError:
+            chat_id = None
+    if chat_id is None:
+        await msg.reply_text(
+            fmt_error(
+                "Usage: <code>/leavechat &lt;chat_id&gt;</code>\n"
+                "Group chat IDs are negative numbers (supergroups start "
+                "with -100), exactly as shown in the error notice."
+            ),
+            parse_mode="HTML",
+        )
+        return
+    if chat_id > 0:
+        await msg.reply_text(
+            fmt_error(
+                f"<code>{chat_id}</code> is a positive ID, which is a user, "
+                "not a group. Group chat IDs are negative (supergroups "
+                "start with -100). Check the ID and try again."
+            ),
+            parse_mode="HTML",
+        )
+        return
+
+    # Best-effort title for the confirmation; leaving matters more.
+    title = ""
+    try:
+        chat = await context.bot.get_chat(chat_id=chat_id)
+        title = getattr(chat, "title", "") or ""
+    except Exception:
+        pass
+
+    try:
+        await context.bot.leave_chat(chat_id=chat_id)
+    except Exception as e:
+        logger.error(f"/leavechat {chat_id} failed: {e}")
+        await msg.reply_text(
+            fmt_error(
+                f"Couldn't leave chat <code>{chat_id}</code>: "
+                f"{html.escape(str(e))}\n"
+                "The bot may already be out of that chat, or the ID is wrong."
+            ),
+            parse_mode="HTML",
+        )
+        return
+
+    logger.info(f"Left chat {chat_id} ({title!r}) on admin {user.id} request")
+    label = f" <b>{html.escape(title)}</b>" if title else ""
+    await msg.reply_text(
+        fmt_success(
+            f"Left chat{label} (<code>{chat_id}</code>). "
+            "With allow-groups disabled in BotFather, nobody can add "
+            "the bot back."
+        ),
+        parse_mode="HTML",
+    )
+
+
 def _chat_enabled_for(chat) -> bool:
     """DMs: chat is always on. Groups: off by default, /chat on enables it."""
     if not chat or getattr(chat, "type", "") == "private":
@@ -3024,6 +3102,7 @@ def main() -> None:
     application.add_handler(CommandHandler("song", song_command, block=False))
     application.add_handler(CommandHandler("savesticker", savesticker_command, block=False))
     application.add_handler(CommandHandler("mystickers", mystickers_command, block=False))
+    application.add_handler(CommandHandler("leavechat", leavechat_command))
     application.add_handler(MessageHandler(filters.VOICE, handle_voice_message, block=False))
 
     # Register Settings & Media Download Button callback handlers (block=False for non-blocking UI)

@@ -988,6 +988,94 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
+def _is_youtube_shorts_url(url: str) -> bool:
+    """True for youtube.com/shorts/<id> links (not regular watch links)."""
+    try:
+        return "/shorts/" in urlparse(url).path.lower()
+    except Exception:
+        return "/shorts/" in str(url).lower()
+
+
+def _youtube_effective_quality(url: str, quality) -> int:
+    """Quality actually requested from yt-dlp.
+
+    Shorts are capped at 720p: at 1080p the portrait file plus the merge
+    does not finish inside the per-strategy timeout on the constrained
+    host (0.1 vCPU / 256 MB), and the timed-out thread keeps running
+    alongside the pytubefix fallback, which OOM-restarts the bot.
+    """
+    try:
+        q_val = int(quality)
+    except (ValueError, TypeError):
+        q_val = 1080
+    if _is_youtube_shorts_url(url):
+        q_val = min(q_val, 720)
+    return q_val
+
+
+def _youtube_video_format(url: str, q_val: int):
+    """(format selector, format_sort) for a video download at q_val.
+
+    The selector carries an explicit height cap so format_sort is not the
+    only thing keeping a 1080p request from pulling a taller stream. For
+    portrait Shorts the cap is on the long side: 720p means 720x1280.
+    """
+    if q_val > 1080:
+        # 4K/2K: allow any video codec (VP9/AV1), YouTube has no AVC there.
+        return (
+            'bestvideo+bestaudio[format_note*=original][acodec^=mp4a]/'
+            'bestvideo+bestaudio/'
+            'best',
+            [f'res:{q_val}', 'lang:original', 'fps', 'quality'],
+        )
+    max_height = (q_val * 16 + 8) // 9 if _is_youtube_shorts_url(url) else q_val
+    return (
+        f'bestvideo[vcodec^=avc][height<={max_height}]+bestaudio[format_note*=original][acodec^=mp4a]/'
+        f'bestvideo[vcodec^=avc][height<={max_height}]+bestaudio[acodec^=mp4a]/'
+        f'bestvideo[ext=mp4][height<={max_height}]+bestaudio[ext=m4a]/'
+        'bestvideo+bestaudio/'
+        'best[ext=mp4]/'
+        'best',
+        [f'res:{q_val}', 'lang:original', 'vcodec:avc', 'acodec:mp4a', 'fps'],
+    )
+
+
+def _youtube_client_opts(use_cookies: bool, cookies_file, q_val: int = 1080) -> dict:
+    """Player-client options for one yt-dlp strategy.
+
+    Do NOT force the android/ios clients: YouTube now requires a PO token
+    for those clients (and does not accept account cookies with them), and
+    the PO token provider is disabled on this host because it stalls/OOMs
+    the 256 MB box. Forcing android/ios is what produced the
+    thumbnails-only ("Only images/thumbnails available") failures, fresh
+    cookies or not. Omitting player_client lets yt-dlp use its maintained
+    default clients, which need no PO token; the JS runtimes must be named
+    or those defaults shrink and format solving fails. The cookie strategy
+    is the same defaults with the account cookies attached. 4K keeps its
+    explicit web/tv/android list, since the logged-out defaults may not
+    offer 4K formats.
+    """
+    if q_val > 1080 and not use_cookies:
+        return {'extractor_args': {'youtube': {'player_client': ['web', 'tv', 'android']}}}
+    opts = {'js_runtimes': {'deno': {}, 'node': {}}}
+    if use_cookies and cookies_file and os.path.exists(cookies_file):
+        opts['cookiefile'] = cookies_file
+    return opts
+
+
+def _youtube_strategy_modes(cookies_file, q_val: int = 1080) -> tuple:
+    """Which strategies to run, as use_cookies flags in order.
+
+    The second (cookie) strategy is skipped when there is no cookie file
+    and it would be identical to the first, so a failure does not burn a
+    second full timeout on the same request. 4K always runs both, since
+    its first strategy uses a different client list.
+    """
+    if q_val > 1080 or (cookies_file and os.path.exists(cookies_file)):
+        return (False, True)
+    return (False,)
+
+
 async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> dict:
     """Download a YouTube video directly on the local host with optimized mobile clients."""
     filename = f"{uuid.uuid4().hex}"
@@ -996,7 +1084,9 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
     loop = asyncio.get_running_loop()
 
     # Adapt resource usage to the environment
-    _concurrent_frags = 2 if IS_TERMUX else 4
+    # 2 fragments even off Termux: the production host is 0.1 vCPU / 256 MB,
+    # and 4 parallel fragment downloads plus the merge starve each other.
+    _concurrent_frags = 2
     _sock_timeout = 15 if IS_TERMUX else 20
     _strategy_timeout = 60 if IS_TERMUX else 120
 
@@ -1107,18 +1197,19 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
                     'extractor_retries': 0,
                     'quiet': not os.getenv('YT_DEBUG'),
                 }
-                if not use_fallback_clients:
-                    opts['extractor_args'] = {'youtube': {'player_client': ['android', 'ios']}}
-                else:
-                    opts['js_runtimes'] = {'deno': {}, 'node': {}}
-                    if YOUTUBE_COOKIES_FILE and os.path.exists(YOUTUBE_COOKIES_FILE):
-                        opts['cookiefile'] = YOUTUBE_COOKIES_FILE
+                opts.update(_youtube_client_opts(use_fallback_clients, YOUTUBE_COOKIES_FILE))
                 if yt_proxy:
                     opts['proxy'] = yt_proxy
                 return opts
 
             last_audio_err = None
-            for idx, fallback_mode in enumerate((False, True), start=1):
+            for idx, fallback_mode in enumerate(
+                _youtube_strategy_modes(YOUTUBE_COOKIES_FILE), start=1
+            ):
+                logger.info(
+                    f"YouTube audio strategy {idx}: "
+                    f"{'default clients + cookies' if fallback_mode else 'default clients, no cookies'}"
+                )
                 try:
                     result = _run_single_strategy(_make_audio_opts(fallback_mode), url, idx)
                     if result:
@@ -1130,31 +1221,12 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
             raise Exception(f"Failed to download YouTube audio: {last_audio_err or 'unknown error'}")
 
         # ─── OPTION B: Video Download (Dedicated Single Strategy) ───
-        try:
-            q_val = int(quality)
-        except (ValueError, TypeError):
-            q_val = 1080
+        q_val = _youtube_effective_quality(url, quality)
+        if _is_youtube_shorts_url(url) and str(q_val) != str(quality):
+            logger.info(f"Shorts quality capped at {q_val}p (requested {quality}) for {url}")
 
         logger.info(f"Downloading YouTube video ({q_val}p): {url}...")
-        # For 4K/2K, allow any video codec (VP9/AV1) since YouTube does not encode 4K in AVC/H.264
-        if q_val > 1080:
-            fast_format = (
-                'bestvideo+bestaudio[format_note*=original][acodec^=mp4a]/'
-                'bestvideo+bestaudio/'
-                'best'
-            )
-            sort_list = [f'res:{q_val}', 'lang:original', 'fps', 'quality']
-        else:
-            # Prioritize H.264 video + AAC audio; format_sort 'res:{q_val}' handles both landscape and portrait (Shorts) up to q_val
-            fast_format = (
-                'bestvideo[vcodec^=avc]+bestaudio[format_note*=original][acodec^=mp4a]/'
-                'bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/'
-                'bestvideo[ext=mp4]+bestaudio[ext=m4a]/'
-                'bestvideo+bestaudio/'
-                'best[ext=mp4]/'
-                'best'
-            )
-            sort_list = [f'res:{q_val}', 'lang:original', 'vcodec:avc', 'acodec:mp4a', 'fps']
+        fast_format, sort_list = _youtube_video_format(url, q_val)
 
         def _make_video_opts(use_fallback_clients: bool = False) -> dict:
             opts = {
@@ -1174,21 +1246,20 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
                 'quiet': not os.getenv('YT_DEBUG'),
                 'verbose': bool(os.getenv('YT_DEBUG')),
             }
-            if not use_fallback_clients:
-                if q_val > 1080:
-                    opts['extractor_args'] = {'youtube': {'player_client': ['web', 'tv', 'android']}}
-                else:
-                    opts['extractor_args'] = {'youtube': {'player_client': ['android', 'ios']}}
-            else:
-                opts['js_runtimes'] = {'deno': {}, 'node': {}}
-                if YOUTUBE_COOKIES_FILE and os.path.exists(YOUTUBE_COOKIES_FILE):
-                    opts['cookiefile'] = YOUTUBE_COOKIES_FILE
+            opts.update(_youtube_client_opts(use_fallback_clients, YOUTUBE_COOKIES_FILE, q_val))
             if yt_proxy:
                 opts['proxy'] = yt_proxy
             return opts
 
         last_err = None
-        for idx, fallback_mode in enumerate((False, True), start=1):
+        for idx, fallback_mode in enumerate(
+            _youtube_strategy_modes(YOUTUBE_COOKIES_FILE, q_val), start=1
+        ):
+            logger.info(
+                f"YouTube video strategy {idx}: "
+                f"{'default clients + cookies' if fallback_mode else 'default clients, no cookies'}"
+                f" at {q_val}p"
+            )
             try:
                 result = _run_single_strategy(_make_video_opts(fallback_mode), url, idx)
                 if result:

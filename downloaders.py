@@ -999,17 +999,18 @@ def _is_youtube_shorts_url(url: str) -> bool:
 def _youtube_effective_quality(url: str, quality) -> int:
     """Quality actually requested from yt-dlp.
 
-    Shorts are capped at 720p: at 1080p the portrait file plus the merge
-    does not finish inside the per-strategy timeout on the constrained
-    host (0.1 vCPU / 256 MB), and the timed-out thread keeps running
-    alongside the pytubefix fallback, which OOM-restarts the bot.
+    Shorts are capped at 480p: at 720p and 1080p the portrait file plus
+    the merge does not finish inside the per-strategy timeout on the
+    constrained host (0.1 vCPU / 256 MB), and the timed-out thread keeps
+    running alongside the pytubefix fallback, which OOM-restarts the bot.
+    Live tests 2026-12-20 timed out at both 1080p and 720p.
     """
     try:
         q_val = int(quality)
     except (ValueError, TypeError):
         q_val = 1080
     if _is_youtube_shorts_url(url):
-        q_val = min(q_val, 720)
+        q_val = min(q_val, 480)
     return q_val
 
 
@@ -1018,7 +1019,7 @@ def _youtube_video_format(url: str, q_val: int):
 
     The selector carries an explicit height cap so format_sort is not the
     only thing keeping a 1080p request from pulling a taller stream. For
-    portrait Shorts the cap is on the long side: 720p means 720x1280.
+    portrait Shorts the cap is on the long side: 480p means 480x854.
     """
     if q_val > 1080:
         # 4K/2K: allow any video codec (VP9/AV1), YouTube has no AVC there.
@@ -1040,7 +1041,8 @@ def _youtube_video_format(url: str, q_val: int):
     )
 
 
-def _youtube_client_opts(use_cookies: bool, cookies_file, q_val: int = 1080) -> dict:
+def _youtube_client_opts(use_cookies: bool, cookies_file, q_val: int = 1080,
+                         player_clients=None) -> dict:
     """Player-client options for one yt-dlp strategy.
 
     Do NOT force the android/ios clients: YouTube now requires a PO token
@@ -1049,31 +1051,64 @@ def _youtube_client_opts(use_cookies: bool, cookies_file, q_val: int = 1080) -> 
     the 256 MB box. Forcing android/ios is what produced the
     thumbnails-only ("Only images/thumbnails available") failures, fresh
     cookies or not. Omitting player_client lets yt-dlp use its maintained
-    default clients, which need no PO token; the JS runtimes must be named
-    or those defaults shrink and format solving fails. The cookie strategy
-    is the same defaults with the account cookies attached. 4K keeps its
+    default clients; the JS runtimes must be named or those defaults
+    shrink and format solving fails.
+
+    Live test 2026-12-20: default clients with no cookies got an explicit
+    "Sign in to confirm you're not a bot" from this host's IP, so cookies
+    are required here, and default clients with cookies timed out. The tv
+    client is tried first with cookies: it historically avoids both the
+    bot check and the web client's download throttling. 4K keeps its
     explicit web/tv/android list, since the logged-out defaults may not
     offer 4K formats.
     """
-    if q_val > 1080 and not use_cookies:
+    if player_clients:
+        opts = {'extractor_args': {'youtube': {'player_client': list(player_clients)}}}
+    elif q_val > 1080 and not use_cookies:
         return {'extractor_args': {'youtube': {'player_client': ['web', 'tv', 'android']}}}
-    opts = {'js_runtimes': {'deno': {}, 'node': {}}}
+    else:
+        opts = {}
+    opts['js_runtimes'] = {'deno': {}, 'node': {}}
     if use_cookies and cookies_file and os.path.exists(cookies_file):
         opts['cookiefile'] = cookies_file
     return opts
 
 
-def _youtube_strategy_modes(cookies_file, q_val: int = 1080) -> tuple:
-    """Which strategies to run, as use_cookies flags in order.
+def _youtube_strategy_plan(cookies_file, q_val: int = 1080) -> tuple:
+    """Strategies to run, as (label, client_opts) pairs in order.
 
-    The second (cookie) strategy is skipped when there is no cookie file
-    and it would be identical to the first, so a failure does not burn a
-    second full timeout on the same request. 4K always runs both, since
-    its first strategy uses a different client list.
+    With a cookie file: tv client with cookies first, then yt-dlp's
+    default clients with cookies. The no-cookie strategy is dropped when
+    cookies exist, since this host's IP is bot-flagged and it only burns
+    time failing the sign-in check. Without cookies there is only the
+    default-clients attempt. 4K keeps its explicit-client first strategy
+    and always runs a second one.
     """
-    if q_val > 1080 or (cookies_file and os.path.exists(cookies_file)):
-        return (False, True)
-    return (False,)
+    has_cookies = bool(cookies_file and os.path.exists(cookies_file))
+    if q_val > 1080:
+        return (
+            ('web/tv/android clients, no cookies',
+             _youtube_client_opts(False, cookies_file, q_val)),
+            ('default clients + cookies',
+             _youtube_client_opts(True, cookies_file, q_val)),
+        )
+    if has_cookies:
+        return (
+            ('tv client + cookies',
+             _youtube_client_opts(True, cookies_file, q_val, player_clients=['tv'])),
+            ('default clients + cookies',
+             _youtube_client_opts(True, cookies_file, q_val)),
+        )
+    return (
+        ('default clients, no cookies',
+         _youtube_client_opts(False, cookies_file, q_val)),
+    )
+
+
+# Per-strategy timeouts in seconds, by strategy position. The first
+# (cookie) strategy gets the longest budget; the whole download is still
+# capped at 300s by the caller, so later strategies get less.
+_YOUTUBE_STRATEGY_TIMEOUTS = (150, 120)
 
 
 async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> dict:
@@ -1090,12 +1125,52 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
     _sock_timeout = 15 if IS_TERMUX else 20
     _strategy_timeout = 60 if IS_TERMUX else 120
 
-    def _run_single_strategy(opts, url, strategy_num):
-        """Run a single yt-dlp strategy with a hard per-strategy timeout."""
+    def _run_single_strategy(opts, url, strategy_num, timeout=None):
+        """Run a single yt-dlp strategy with a hard per-strategy timeout.
+
+        Always logs elapsed time and download-progress milestones, so the
+        Northflank logs show whether a slow strategy is stuck extracting,
+        downloading (throttled), or merging, without needing YT_DEBUG.
+        """
         import concurrent.futures
+        budget = timeout or _strategy_timeout
+        started = time.monotonic()
+        milestones = set()
+
+        def _progress_hook(status):
+            if status.get('status') == 'downloading':
+                total = status.get('total_bytes') or status.get('total_bytes_estimate')
+                done = status.get('downloaded_bytes') or 0
+                if total:
+                    pct = int(done * 100 / total)
+                    for mark in (25, 50, 75):
+                        if pct >= mark and mark not in milestones:
+                            milestones.add(mark)
+                            logger.info(
+                                f"yt-dlp strategy {strategy_num} progress {mark}% "
+                                f"({done / 1048576:.1f}/{total / 1048576:.1f} MB, "
+                                f"{time.monotonic() - started:.0f}s elapsed) for {url}"
+                            )
+            elif status.get('status') == 'finished':
+                logger.info(
+                    f"yt-dlp strategy {strategy_num} download finished, "
+                    f"post-processing ({time.monotonic() - started:.0f}s elapsed) for {url}"
+                )
+
+        opts = dict(opts)
+        opts['progress_hooks'] = [_progress_hook]
+
         def _inner():
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
+                logger.info(
+                    f"yt-dlp strategy {strategy_num} selected format "
+                    f"{info.get('format_id')} ext={info.get('ext')} "
+                    f"height={info.get('height')} "
+                    f"size={(info.get('filesize') or info.get('filesize_approx') or 0) / 1048576:.1f} MB "
+                    f"protocol={info.get('protocol')} "
+                    f"({time.monotonic() - started:.0f}s elapsed) for {url}"
+                )
                 filepath = ydl.prepare_filename(info)
                 if not os.path.exists(filepath):
                     base = os.path.splitext(filepath)[0]
@@ -1115,8 +1190,12 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         fut = pool.submit(_inner)
         try:
-            res = fut.result(timeout=_strategy_timeout)
+            res = fut.result(timeout=budget)
             pool.shutdown(wait=False)
+            logger.info(
+                f"yt-dlp strategy {strategy_num} finished in "
+                f"{time.monotonic() - started:.0f}s for {url}"
+            )
             return res
         except concurrent.futures.TimeoutError:
             if fut.done() and not fut.exception():
@@ -1125,10 +1204,14 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
                 if res:
                     return res
             pool.shutdown(wait=False, cancel_futures=True)
-            logger.warning(f"yt-dlp strategy {strategy_num} timed out after {_strategy_timeout}s for {url}")
-            raise Exception(f"Strategy {strategy_num} timed out after {_strategy_timeout}s")
+            logger.warning(f"yt-dlp strategy {strategy_num} timed out after {budget}s for {url}")
+            raise Exception(f"Strategy {strategy_num} timed out after {budget}s")
         except Exception:
             pool.shutdown(wait=False, cancel_futures=True)
+            logger.info(
+                f"yt-dlp strategy {strategy_num} failed after "
+                f"{time.monotonic() - started:.0f}s for {url}"
+            )
             raise
 
     def _download():
@@ -1177,7 +1260,7 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
                 except Exception as pe:
                     logger.warning(f"pytubefix audio engine failed: {pe}, falling back to yt-dlp...")
 
-            def _make_audio_opts(use_fallback_clients: bool = False) -> dict:
+            def _make_audio_opts(client_opts: dict) -> dict:
                 opts = {
                     'outtmpl': output_template,
                     'format': 'bestaudio[format_note*=original]/bestaudio[language=original]/bestaudio[language=en]/bestaudio/best',
@@ -1196,22 +1279,23 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
                     'retries': 1,
                     'extractor_retries': 0,
                     'quiet': not os.getenv('YT_DEBUG'),
+                    'verbose': bool(os.getenv('YT_DEBUG')),
                 }
-                opts.update(_youtube_client_opts(use_fallback_clients, YOUTUBE_COOKIES_FILE))
+                opts.update(client_opts)
                 if yt_proxy:
                     opts['proxy'] = yt_proxy
                 return opts
 
             last_audio_err = None
-            for idx, fallback_mode in enumerate(
-                _youtube_strategy_modes(YOUTUBE_COOKIES_FILE), start=1
+            for idx, (label, client_opts) in enumerate(
+                _youtube_strategy_plan(YOUTUBE_COOKIES_FILE), start=1
             ):
-                logger.info(
-                    f"YouTube audio strategy {idx}: "
-                    f"{'default clients + cookies' if fallback_mode else 'default clients, no cookies'}"
-                )
+                logger.info(f"YouTube audio strategy {idx}: {label}")
                 try:
-                    result = _run_single_strategy(_make_audio_opts(fallback_mode), url, idx)
+                    result = _run_single_strategy(
+                        _make_audio_opts(client_opts), url, idx,
+                        timeout=_YOUTUBE_STRATEGY_TIMEOUTS[min(idx - 1, 1)],
+                    )
                     if result:
                         return result
                 except Exception as ae:
@@ -1228,7 +1312,7 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
         logger.info(f"Downloading YouTube video ({q_val}p): {url}...")
         fast_format, sort_list = _youtube_video_format(url, q_val)
 
-        def _make_video_opts(use_fallback_clients: bool = False) -> dict:
+        def _make_video_opts(client_opts: dict) -> dict:
             opts = {
                 'outtmpl': output_template,
                 'merge_output_format': 'mp4',
@@ -1246,22 +1330,21 @@ async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> di
                 'quiet': not os.getenv('YT_DEBUG'),
                 'verbose': bool(os.getenv('YT_DEBUG')),
             }
-            opts.update(_youtube_client_opts(use_fallback_clients, YOUTUBE_COOKIES_FILE, q_val))
+            opts.update(client_opts)
             if yt_proxy:
                 opts['proxy'] = yt_proxy
             return opts
 
         last_err = None
-        for idx, fallback_mode in enumerate(
-            _youtube_strategy_modes(YOUTUBE_COOKIES_FILE, q_val), start=1
+        for idx, (label, client_opts) in enumerate(
+            _youtube_strategy_plan(YOUTUBE_COOKIES_FILE, q_val), start=1
         ):
-            logger.info(
-                f"YouTube video strategy {idx}: "
-                f"{'default clients + cookies' if fallback_mode else 'default clients, no cookies'}"
-                f" at {q_val}p"
-            )
+            logger.info(f"YouTube video strategy {idx}: {label} at {q_val}p")
             try:
-                result = _run_single_strategy(_make_video_opts(fallback_mode), url, idx)
+                result = _run_single_strategy(
+                    _make_video_opts(client_opts), url, idx,
+                    timeout=_YOUTUBE_STRATEGY_TIMEOUTS[min(idx - 1, 1)],
+                )
                 if result:
                     return result
             except Exception as e:

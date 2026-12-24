@@ -97,3 +97,29 @@ Set `OPENROUTER_MODEL` in `.env` to any model slug from [openrouter.ai/models](h
 - `meta-llama/llama-4-scout`
 - `openai/gpt-4o`
 - And 100+ more
+
+## Northflank free plan
+
+Use Python 3.12 as in the Docker image. Keep `MAX_CONCURRENT_DOWNLOADS=1`
+and `LOW_MEMORY_MODE=1` (the defaults) for 0.1 vCPU / 256 MiB.
+The shared queue covers YouTube requests and the main yt-dlp extraction
+paths. YouTube attempts run in separate processes. On Linux with cgroup v2,
+the worker stops when the sampled working set reaches 232 MiB on a 256 MiB
+container. Brief spikes between samples can still exceed the limit.
+
+Low-memory mode skips yt-dlp's JavaScript solver. Some videos or qualities
+may be unavailable. The existing pytubefix and configured relay fallbacks
+still apply. On larger hosts, install a supported JS runtime and set
+`LOW_MEMORY_MODE=0` to allow solving. Keep the bot token and cookies in
+runtime secrets.
+
+Run the offline tests and optional public-link check from the repository root.
+The live check downloads temporary files and uses ffprobe. It never sends
+Telegram messages. The second YouTube check simulates the first client's
+failure and reserves 56 MiB to approximate a busier bot.
+
+```sh
+docker build -t telegram-free-test .
+docker run --rm telegram-free-test python -m unittest discover -s tests -p '*_test.py'
+docker run --init --rm --cpus=0.1 --memory=256m --memory-swap=256m -e PYTHONPATH=/app telegram-free-test python tests/live_media.py
+```

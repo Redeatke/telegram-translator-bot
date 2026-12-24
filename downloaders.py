@@ -20,13 +20,15 @@ import time
 import asyncio
 import tempfile
 import threading
-import subprocess
+import sys
+from pathlib import Path
 import uuid
 from typing import Optional
 import ipaddress
 import http.cookiejar
 from urllib.parse import urljoin, urlparse
 import card
+from media_limits import run_worker, run_extractor, slots as _download_semaphore
 
 import httpx
 import yt_dlp
@@ -855,12 +857,6 @@ async def _send_media_file(
             return None
         raise
 
-try:
-    from pytubefix import YouTube as PytubeFixYouTube
-    has_pytubefix = True
-except ImportError:
-    has_pytubefix = False
-
 async def download_youtube_via_relay(url: str, output_dir: str, quality=1080) -> dict:
     """Download a YouTube video via the home relay API. The relay runs on a
     residential IP and streams the file back to us."""
@@ -931,69 +927,6 @@ async def download_youtube_via_relay(url: str, output_dir: str, quality=1080) ->
         }
 
 
-# MP3 bitrate for audio downloads (2026-11-25: Red asked for 320 kbps —
-# the ~130 kbps raw YouTube stream sounded bad). YouTube's own audio
-# streams top out around 160 kbps Opus / 128 kbps AAC, so 320 kbps
-# cannot add detail that isn't in the source — but it guarantees a
-# genuine MP3 file, which matters because the pytubefix fast path just
-# saves YouTube's raw stream with an .mp3 filename and never re-encodes.
-MP3_BITRATE_KBPS = 320
-# Hard cap on the re-encode step: the whole download already has a
-# 300s outer cap, and libmp3lame on a 0.1 vCPU box is slow — a re-encode
-# that would blow the budget must fail fast and fall back to the raw
-# file instead of failing the whole download.
-_MP3_REENCODE_TIMEOUT_SECONDS = 120
-
-
-def _reencode_to_mp3_320(src_path: str) -> Optional[str]:
-    """Re-encode an audio file to a genuine 320 kbps MP3 with ffmpeg.
-
-    Returns the path of the new file, or None when ffmpeg is missing
-    or the re-encode fails for any reason — the caller then keeps the
-    raw downloaded file, so the send never fails because of the
-    re-encode. When a new file is returned the caller owns deleting
-    the source file. Runs synchronously: callers run it inside the
-    download executor thread, never on the event loop.
-    """
-    if not src_path or not os.path.exists(src_path):
-        return None
-    dst_path = os.path.splitext(src_path)[0] + "_320.mp3"
-    if os.path.abspath(dst_path) == os.path.abspath(src_path):
-        return None
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", src_path,
-             "-vn", "-c:a", "libmp3lame", "-b:a", f"{MP3_BITRATE_KBPS}k",
-             dst_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            timeout=_MP3_REENCODE_TIMEOUT_SECONDS, check=False,
-        )
-    except FileNotFoundError:
-        logger.warning("ffmpeg not found — sending audio without 320 kbps re-encode")
-        return None
-    except subprocess.TimeoutExpired:
-        logger.warning("ffmpeg 320 kbps re-encode timed out — sending original audio file")
-        _remove_quietly(dst_path)
-        return None
-    except Exception as e:
-        logger.warning(f"ffmpeg 320 kbps re-encode failed ({e}) — sending original audio file")
-        _remove_quietly(dst_path)
-        return None
-    if proc.returncode != 0 or not os.path.exists(dst_path) or os.path.getsize(dst_path) == 0:
-        logger.warning("ffmpeg 320 kbps re-encode failed — sending original audio file")
-        _remove_quietly(dst_path)
-        return None
-    return dst_path
-
-
-def _remove_quietly(path: str) -> None:
-    """Best-effort file removal, never raising."""
-    try:
-        os.remove(path)
-    except OSError:
-        pass
-
-
 def _is_youtube_shorts_url(url: str) -> bool:
     """True for youtube.com/shorts/<id> links (not regular watch links)."""
     try:
@@ -1007,8 +940,7 @@ def _youtube_effective_quality(url: str, quality) -> int:
 
     Shorts are capped at 480p: at 720p and 1080p the portrait file plus
     the merge does not finish inside the per-strategy timeout on the
-    constrained host (0.1 vCPU / 256 MB), and the timed-out thread keeps
-    running alongside the pytubefix fallback, which OOM-restarts the bot.
+    constrained host (0.1 vCPU / 256 MB), so keep the lower default.
     Live tests 2026-12-20 timed out at both 1080p and 720p.
     """
     try:
@@ -1037,12 +969,12 @@ def _youtube_video_format(url: str, q_val: int):
         )
     max_height = (q_val * 16 + 8) // 9 if _is_youtube_shorts_url(url) else q_val
     return (
+        f'best[ext=mp4][vcodec^=avc][height>={q_val}][height<={max_height}]/'
         f'bestvideo[vcodec^=avc][height<={max_height}]+bestaudio[format_note*=original][acodec^=mp4a]/'
         f'bestvideo[vcodec^=avc][height<={max_height}]+bestaudio[acodec^=mp4a]/'
         f'bestvideo[ext=mp4][height<={max_height}]+bestaudio[ext=m4a]/'
-        'bestvideo+bestaudio/'
-        'best[ext=mp4]/'
-        'best',
+        f'best[ext=mp4][height<={max_height}]/'
+        f'bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]',
         [f'res:{q_val}', 'lang:original', 'vcodec:avc', 'acodec:mp4a', 'fps'],
     )
 
@@ -1071,7 +1003,7 @@ def _youtube_client_opts(use_cookies: bool, cookies_file, q_val: int = 1080,
     if player_clients:
         opts = {'extractor_args': {'youtube': {'player_client': list(player_clients)}}}
     elif q_val > 1080 and not use_cookies:
-        return {'extractor_args': {'youtube': {'player_client': ['web', 'tv', 'android']}}}
+        opts = {'extractor_args': {'youtube': {'player_client': ['web', 'tv', 'android']}}}
     else:
         opts = {}
     opts['js_runtimes'] = {'deno': {}, 'node': {}}
@@ -1111,285 +1043,73 @@ def _youtube_strategy_plan(cookies_file, q_val: int = 1080) -> tuple:
     )
 
 
-# Per-strategy timeouts in seconds, by strategy position. The first
-# (cookie) strategy gets the longest budget; the whole download is still
-# capped at 300s by the caller, so later strategies get less.
+# Per-attempt deadlines in seconds, within a 300-second total budget.
 _YOUTUBE_STRATEGY_TIMEOUTS = (150, 120)
 
 
 async def _download_youtube_local(url: str, output_dir: str, quality=1080) -> dict:
-    """Download a YouTube video directly on the local host with optimized mobile clients."""
-    filename = f"{uuid.uuid4().hex}"
-    output_template = os.path.join(output_dir, f"{filename}.%(ext)s")
+    """Bound each attempt independently and reap its process tree before retrying."""
+    audio = str(quality).lower() in ("audio", "mp3")
+    q = 1080 if audio else _youtube_effective_quality(url, quality)
+    opts = {
+        "noplaylist": True, "concurrent_fragment_downloads": 1,
+        "socket_timeout": 15 if IS_TERMUX else 20, "retries": 1,
+        "extractor_retries": 0, "quiet": True, "noprogress": True,
+        "source_address": "0.0.0.0", "http_headers": {"Accept-Language": "en-US,en;q=0.9"},
+        "postprocessor_args": {"ffmpeg": ["-threads", "1"]},
+    }
+    proxy = get_youtube_proxy()
+    if proxy:
+        opts["proxy"] = proxy
+    if audio:
+        opts.update(format="bestaudio[format_note*=original]/bestaudio[language=original]/bestaudio[language=en]/bestaudio/best",
+                    format_sort=["lang:original", "ext:m4a:10", "quality"],
+                    postprocessors=[dict(key="FFmpegExtractAudio", preferredcodec="mp3", preferredquality="320")])
+    else:
+        opts["format"], opts["format_sort"] = _youtube_video_format(url, q)
+        opts["merge_output_format"] = "mp4"  # yt-dlp stream-copies both tracks
 
-    loop = asyncio.get_running_loop()
-
-    # Adapt resource usage to the environment
-    # 2 fragments even off Termux: the production host is 0.1 vCPU / 256 MB,
-    # and 4 parallel fragment downloads plus the merge starve each other.
-    _concurrent_frags = 2
-    _sock_timeout = 15 if IS_TERMUX else 20
-    _strategy_timeout = 60 if IS_TERMUX else 120
-
-    def _run_single_strategy(opts, url, strategy_num, timeout=None):
-        """Run a single yt-dlp strategy with a hard per-strategy timeout.
-
-        Always logs elapsed time and download-progress milestones, so the
-        Northflank logs show whether a slow strategy is stuck extracting,
-        downloading (throttled), or merging, without needing YT_DEBUG.
-        """
-        import concurrent.futures
-        budget = timeout or _strategy_timeout
-        started = time.monotonic()
-        milestones = set()
-
-        def _progress_hook(status):
-            if status.get('status') == 'downloading':
-                total = status.get('total_bytes') or status.get('total_bytes_estimate')
-                done = status.get('downloaded_bytes') or 0
-                if total:
-                    pct = int(done * 100 / total)
-                    for mark in (25, 50, 75):
-                        if pct >= mark and mark not in milestones:
-                            milestones.add(mark)
-                            logger.info(
-                                f"yt-dlp strategy {strategy_num} progress {mark}% "
-                                f"({done / 1048576:.1f}/{total / 1048576:.1f} MB, "
-                                f"{time.monotonic() - started:.0f}s elapsed) for {url}"
-                            )
-            elif status.get('status') == 'finished':
-                logger.info(
-                    f"yt-dlp strategy {strategy_num} download finished, "
-                    f"post-processing ({time.monotonic() - started:.0f}s elapsed) for {url}"
-                )
-
-        opts = dict(opts)
-        opts['progress_hooks'] = [_progress_hook]
-
-        def _inner():
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                logger.info(
-                    f"yt-dlp strategy {strategy_num} selected format "
-                    f"{info.get('format_id')} ext={info.get('ext')} "
-                    f"height={info.get('height')} "
-                    f"size={(info.get('filesize') or info.get('filesize_approx') or 0) / 1048576:.1f} MB "
-                    f"protocol={info.get('protocol')} "
-                    f"({time.monotonic() - started:.0f}s elapsed) for {url}"
-                )
-                filepath = ydl.prepare_filename(info)
-                if not os.path.exists(filepath):
-                    base = os.path.splitext(filepath)[0]
-                    for ext in ['.mp3', '.m4a', '.mp4', '.webm', '.mkv']:
-                        if os.path.exists(base + ext):
-                            filepath = base + ext
-                            break
-                if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
-                    return {
-                        'filepath': filepath,
-                        'title': info.get('title', 'Video'),
-                        'duration': info.get('duration', 0),
-                    }
-                return None
-
-        # Use a dedicated thread with a non-blocking timeout guard (never wait on a hung thread)
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        fut = pool.submit(_inner)
-        try:
-            res = fut.result(timeout=budget)
-            pool.shutdown(wait=False)
-            logger.info(
-                f"yt-dlp strategy {strategy_num} finished in "
-                f"{time.monotonic() - started:.0f}s for {url}"
-            )
-            return res
-        except concurrent.futures.TimeoutError:
-            if fut.done() and not fut.exception():
-                res = fut.result()
-                pool.shutdown(wait=False)
-                if res:
-                    return res
-            pool.shutdown(wait=False, cancel_futures=True)
-            logger.warning(f"yt-dlp strategy {strategy_num} timed out after {budget}s for {url}")
-            raise Exception(f"Strategy {strategy_num} timed out after {budget}s")
-        except Exception:
-            pool.shutdown(wait=False, cancel_futures=True)
-            logger.info(
-                f"yt-dlp strategy {strategy_num} failed after "
-                f"{time.monotonic() - started:.0f}s for {url}"
-            )
-            raise
-
-    def _download():
-        logger.info(f"Downloading YouTube media: {url} (quality={quality})...")
-        if IS_TERMUX:
-            logger.info("Termux environment detected — using lightweight download settings.")
-
-        is_audio = str(quality).lower() in ("audio", "mp3")
-        yt_proxy = get_youtube_proxy()
-        pytube_proxies = {"http": yt_proxy, "https": yt_proxy} if yt_proxy else None
-
-        # ─── OPTION A: MP3 Audio Download (Dedicated Single Strategy) ───
-        if is_audio:
-            logger.info(f"Downloading YouTube audio: {url}...")
-            # Pytubefix fast audio engine (strictly selects original/default audio track)
-            if has_pytubefix:
-                try:
-                    logger.info(f"Using pytubefix fast audio engine for {url}...")
-                    yt = PytubeFixYouTube(url, proxies=pytube_proxies) if pytube_proxies else PytubeFixYouTube(url)
-                    audio_streams = yt.streams.filter(only_audio=True)
-                    stream = None
-                    if audio_streams:
-                        orig_candidates = [s for s in audio_streams if getattr(s, 'is_default_audio_track', False)]
-                        if not orig_candidates:
-                            orig_candidates = [s for s in audio_streams if 'original' in str(getattr(s, 'audio_track_name_regionalized', '') or '').lower()]
-                        if not orig_candidates:
-                            orig_candidates = [s for s in audio_streams if str(getattr(s, 'audio_track_language_id', '') or '').lower().startswith('en')]
-                        candidates = orig_candidates if orig_candidates else list(audio_streams)
-                        candidates.sort(key=lambda s: int(str(s.abr or 0).replace('kbps', '') or 0) if str(s.abr or 0).replace('kbps', '').isdigit() else 0, reverse=True)
-                        stream = candidates[0]
-                    if stream:
-                        fp = stream.download(output_path=output_dir, filename=f"{filename}.mp3")
-                        if os.path.exists(fp) and os.path.getsize(fp) > 0:
-                            # The raw stream is Opus/AAC merely named .mp3 —
-                            # re-encode it to a genuine 320 kbps MP3. If the
-                            # re-encode fails, send the raw file instead.
-                            encoded = _reencode_to_mp3_320(fp)
-                            if encoded:
-                                _remove_quietly(fp)
-                                fp = encoded
-                            return {
-                                'filepath': fp,
-                                'title': yt.title or 'Audio',
-                                'duration': yt.length or 0,
-                            }
-                except Exception as pe:
-                    logger.warning(f"pytubefix audio engine failed: {pe}, falling back to yt-dlp...")
-
-            def _make_audio_opts(client_opts: dict) -> dict:
-                opts = {
-                    'outtmpl': output_template,
-                    'format': 'bestaudio[format_note*=original]/bestaudio[language=original]/bestaudio[language=en]/bestaudio/best',
-                    'format_sort': ['lang:original', 'ext:m4a:10', 'quality'],
-                    'http_headers': {'Accept-Language': 'en-US,en;q=0.9'},
-                    'source_address': '0.0.0.0',
-                    'noplaylist': True,
-                    'compat_opts': ['no-plugins'],
-                    'postprocessors': [{
-                        'key': 'FFmpegExtractAudio',
-                        'preferredcodec': 'mp3',
-                        'preferredquality': '320',
-                    }],
-                    'concurrent_fragment_downloads': _concurrent_frags,
-                    'socket_timeout': _sock_timeout,
-                    'retries': 1,
-                    'extractor_retries': 0,
-                    'quiet': not os.getenv('YT_DEBUG'),
-                    'verbose': bool(os.getenv('YT_DEBUG')),
-                }
-                opts.update(client_opts)
-                if yt_proxy:
-                    opts['proxy'] = yt_proxy
-                return opts
-
-            last_audio_err = None
-            for idx, (label, client_opts) in enumerate(
-                _youtube_strategy_plan(YOUTUBE_COOKIES_FILE), start=1
-            ):
-                logger.info(f"YouTube audio strategy {idx}: {label}")
-                try:
-                    result = _run_single_strategy(
-                        _make_audio_opts(client_opts), url, idx,
-                        timeout=_YOUTUBE_STRATEGY_TIMEOUTS[min(idx - 1, 1)],
-                    )
-                    if result:
-                        return result
-                except Exception as ae:
-                    last_audio_err = ae
-                    logger.warning(f"yt-dlp audio strategy {idx} failed: {ae}")
-
-            raise Exception(f"Failed to download YouTube audio: {last_audio_err or 'unknown error'}")
-
-        # ─── OPTION B: Video Download (Dedicated Single Strategy) ───
-        q_val = _youtube_effective_quality(url, quality)
-        if _is_youtube_shorts_url(url) and str(q_val) != str(quality):
-            logger.info(f"Shorts quality capped at {q_val}p (requested {quality}) for {url}")
-
-        logger.info(f"Downloading YouTube video ({q_val}p): {url}...")
-        fast_format, sort_list = _youtube_video_format(url, q_val)
-
-        def _make_video_opts(client_opts: dict) -> dict:
-            opts = {
-                'outtmpl': output_template,
-                'merge_output_format': 'mp4',
-                'format': fast_format,
-                'format_sort': sort_list,
-                'http_headers': {'Accept-Language': 'en-US,en;q=0.9'},
-                'source_address': '0.0.0.0',
-                'noplaylist': True,
-                'compat_opts': ['no-plugins'],
-                'postprocessor_args': {'merger': ['-c:v', 'copy', '-c:a', 'aac']},
-                'concurrent_fragment_downloads': _concurrent_frags,
-                'socket_timeout': _sock_timeout,
-                'retries': 1,
-                'extractor_retries': 0,
-                'quiet': not os.getenv('YT_DEBUG'),
-                'verbose': bool(os.getenv('YT_DEBUG')),
-            }
-            opts.update(client_opts)
-            if yt_proxy:
-                opts['proxy'] = yt_proxy
-            return opts
-
-        last_err = None
-        for idx, (label, client_opts) in enumerate(
-            _youtube_strategy_plan(YOUTUBE_COOKIES_FILE, q_val), start=1
-        ):
-            logger.info(f"YouTube video strategy {idx}: {label} at {q_val}p")
+    attempts = list(_youtube_strategy_plan(YOUTUBE_COOKIES_FILE, q))
+    if os.getenv("LOW_MEMORY_MODE", "1") == "1":
+        # Skip yt-dlp's JS solver on 256 MiB. Keep cookie-aware client
+        # selection, then let pytubefix or a configured relay handle failures.
+        for _, client in attempts:
+            client.setdefault("extractor_args", {}).setdefault("youtube", {})["player_skip"] = ["js"]
+            client["js_runtimes"] = {}
+            client["no_warnings"] = True
+    attempts.insert(0 if audio else len(attempts), ("pytubefix", {}))
+    worker = str(Path(__file__).with_name("youtube_worker.py"))
+    last_error = "No playable stream"
+    async with asyncio.timeout(300):
+        for idx, (label, client) in enumerate(attempts):
+            logger.info("YouTube attempt %d: %s", idx + 1, label)
+            base = Path(output_dir) / uuid.uuid4().hex
+            result = base.with_suffix(".json")
+            request = dict(url=url, pytube=label == "pytubefix", result=str(result),
+                           opts=dict(opts, **client, outtmpl=str(base) + ".%(ext)s"))
             try:
-                result = _run_single_strategy(
-                    _make_video_opts(client_opts), url, idx,
-                    timeout=_YOUTUBE_STRATEGY_TIMEOUTS[min(idx - 1, 1)],
-                )
-                if result:
-                    return result
-            except Exception as e:
-                last_err = e
-                logger.warning(f"yt-dlp video strategy {idx} failed: {e}")
-
-        # Fallback to pytubefix for video (progressive only to ensure sound)
-        if has_pytubefix:
-            try:
-                logger.info(f"Trying pytubefix video fallback for {url}...")
-                yt = PytubeFixYouTube(url, proxies=pytube_proxies) if pytube_proxies else PytubeFixYouTube(url)
-                stream = yt.streams.filter(progressive=True, file_extension='mp4').get_highest_resolution() or yt.streams.filter(progressive=True).get_highest_resolution()
-                if stream:
-                    fp = stream.download(output_path=output_dir, filename=f"{filename}.mp4")
-                    return {
-                        'filepath': fp,
-                        'title': yt.title or 'Video',
-                        'duration': yt.length or 0,
-                    }
-            except Exception as pe:
-                logger.warning(f"pytubefix video fallback failed: {pe}")
-                if not last_err:
-                    last_err = pe
-
-        raise Exception(str(last_err) if last_err else "Failed to download YouTube video after trying available engines.")
-
-    try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _download),
-            timeout=300  # 5 minute hard cap on any single download
-        )
-    except asyncio.TimeoutError:
-        raise Exception("YouTube download timed out after 5 minutes.")
+                await run_worker([sys.executable, worker], json.dumps(request).encode(),
+                                 _YOUTUBE_STRATEGY_TIMEOUTS[min(idx, 1)])
+                data = json.loads(result.read_text(encoding="utf-8"))
+                if "error" not in data:
+                    return data
+                last_error = data["error"]
+            except TimeoutError:
+                last_error = "YouTube attempt timed out"
+            except (RuntimeError, OSError, ValueError) as exc:
+                last_error = str(exc)
+            finally:
+                result.unlink(missing_ok=True)
+            logger.warning("YouTube attempt %d failed: %s", idx + 1, last_error)
+            for partial in base.parent.glob(base.name + ".*"):
+                partial.unlink(missing_ok=True)
+    raise yt_dlp.utils.DownloadError(last_error)
 
 
 async def download_youtube_video(url: str, output_dir: str, quality=1080) -> dict:
     """Download a YouTube video. Tries high-speed direct download on the hosting server first;
     falls back to residential home relay if blocked."""
-    # Step 1: Direct fast download on host server (e.g. Northflank 1Gbps connection)
+    # A memory cutoff stops local attempts. The relay can still handle the request.
     try:
         logger.info(f"Attempting high-speed direct YouTube download on host: {url} (quality={quality})")
         return await _download_youtube_local(url, output_dir, quality=quality)
@@ -1409,8 +1129,6 @@ async def download_youtube_video(url: str, output_dir: str, quality=1080) -> dic
 
 
 # Download queue manager: limits concurrent heavy downloads to prevent server overload
-MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
-_download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 _queued_downloads_count = 0
 _active_yt_downloads = set()
 _active_yt_downloads_lock = threading.Lock()
@@ -1584,6 +1302,11 @@ async def execute_youtube_download(target_message, yt_url: str, context: Context
 
                 logger.info(f"YouTube {'audio' if is_audio else 'video'} sent successfully: {title}")
 
+    except MemoryError:
+        await _safe_edit_status(status_msg, fmt_warning(
+            "The server is low on memory. Try a smaller video or a lower quality."))
+    except TimeoutError:
+        await _safe_edit_status(status_msg, fmt_warning("The download timed out. Please try again later."))
     except yt_dlp.utils.DownloadError as e:
         error_str = str(e)
         logger.error(f"YouTube DownloadError for {yt_url}: {error_str}")
@@ -1802,7 +1525,6 @@ async def download_twitch_clip(url: str, output_dir: str) -> dict:
     filename = f"{uuid.uuid4().hex}"
     output_template = os.path.join(output_dir, f"{filename}.%(ext)s")
 
-    loop = asyncio.get_running_loop()
 
     def _download():
         logger.info(f"Downloading Twitch clip: {url}...")
@@ -1832,8 +1554,8 @@ async def download_twitch_clip(url: str, output_dir: str) -> dict:
         raise Exception("Failed to download Twitch clip.")
 
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _download),
+        return await run_extractor(
+            _download,
             timeout=180  # 3 minute cap for clips
         )
     except asyncio.TimeoutError:
@@ -1950,7 +1672,6 @@ async def download_generic_media(url: str, output_dir: str, platform_name: str =
     filename = f"{uuid.uuid4().hex}"
     output_template = os.path.join(output_dir, f"{filename}.%(ext)s")
 
-    loop = asyncio.get_running_loop()
 
     def _download():
         logger.info(f"Downloading {platform_name} video: {url}...")
@@ -1958,7 +1679,7 @@ async def download_generic_media(url: str, output_dir: str, platform_name: str =
             'outtmpl': output_template,
             # Prefer a direct progressive MP4 stream; fall back to merging best video+audio into MP4.
             # Explicitly avoid HLS-only selections that leave ffmpeg with a .m3u8 playlist file.
-            'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best',
+            'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
             'format_sort': ['res:1080', 'ext:mp4:m4a'],
             'merge_output_format': 'mp4',
             'hls_prefer_native': False,   # use ffmpeg for HLS muxing — produces a proper MP4 on disk
@@ -1992,8 +1713,8 @@ async def download_generic_media(url: str, output_dir: str, platform_name: str =
         raise Exception(f"Failed to download {platform_name} media.")
 
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _download),
+        return await run_extractor(
+            _download,
             timeout=180
         )
     except asyncio.TimeoutError:
@@ -2074,7 +1795,6 @@ async def download_video_source(url: str, output_dir: str) -> Optional[str]:
     if INSTAGRAM_URL_PATTERN.search(url):
         clean_ig_url = sanitize_instagram_url(url)
         try:
-            loop = asyncio.get_running_loop()
             ig_proxy = get_instagram_proxy()
 
             def _extract_ig():
@@ -2102,7 +1822,7 @@ async def download_video_source(url: str, output_dir: str) -> Optional[str]:
                             return item_url
                 return None
 
-            video_cdn_url = await asyncio.wait_for(loop.run_in_executor(None, _extract_ig), timeout=35.0)
+            video_cdn_url = await run_extractor(_extract_ig, timeout=35.0)
             if not video_cdn_url:
                 fb_data = await fetch_instagram_via_embed_proxy(clean_ig_url)
                 if fb_data and fb_data.get('items') and fb_data['items'][0].get('is_video'):
@@ -2534,7 +2254,6 @@ async def execute_instagram_download(target_message, url: str, context: ContextT
             pass
 
         try:
-            loop = asyncio.get_running_loop()
 
             def _extract(proxy: Optional[str]):
                 ydl_opts = {
@@ -2579,8 +2298,8 @@ async def execute_instagram_download(target_message, url: str, context: ContextT
             for attempt in range(max_attempts if data is None else 0):
                 active_proxy = get_instagram_proxy()
                 try:
-                    data = await asyncio.wait_for(
-                        loop.run_in_executor(None, lambda p=active_proxy: _extract(p)),
+                    data = await run_extractor(
+                        lambda p=active_proxy: _extract(p),
                         timeout=45
                     )
                     break

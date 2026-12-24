@@ -30,6 +30,8 @@ search failures return None or {"error": "search_unavailable"}.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
+from media_limits import run_extractor
 import json
 import logging
 import os
@@ -309,17 +311,7 @@ def clear_music_cache() -> None:
 def _youtube_search_opts() -> dict:
     """yt-dlp opts for song search AND direct-URL probing.
 
-    The search call used to run with bare yt-dlp defaults — no player
-    client, no cookies, no headers. The download path
-    (downloaders._make_audio_opts) already uses the Android/iOS player
-    clients, because the default web client is the one YouTube
-    challenges most from datacenter IPs, and the PO-token provider
-    installed in the Dockerfile is disabled process-wide
-    (downloaders.py stubs yt_dlp.plugins.load_plugins out: bgutil
-    spawns deno/node and stalls/OOMs the 0.1 vCPU / 256 MB box), so
-    search cannot rely on it either. Match the downloader's first
-    strategy here (Android/iOS clients + YouTube cookies when set)
-    so search is no longer the weakest link.
+    Use explicit search clients and the configured cookies.
     """
     opts: dict = {
         "quiet": True,
@@ -632,14 +624,13 @@ async def search_song(
     # 2. yt-dlp ytsearch1 (top result only).
     search = _search or _default_search
     try:
-        loop = asyncio.get_running_loop()
         # A hung yt-dlp search (blocked/slow YouTube from the host's
         # IP) must time out instead of leaving the user stuck at
         # "Looking for…" forever — wait_for raises TimeoutError, which
         # is caught below and reported as search_unavailable.
         # (The executor thread itself keeps running; only the wait ends.)
-        info = await asyncio.wait_for(
-            loop.run_in_executor(None, search, query),
+        info = await run_extractor(
+            partial(search, query),
             timeout=SEARCH_TIMEOUT_SECONDS,
         )
     except Exception:
@@ -755,9 +746,8 @@ async def probe_video_duration(
 
     extract = _extract or _default_extract
     try:
-        loop = asyncio.get_running_loop()
-        info = await asyncio.wait_for(
-            loop.run_in_executor(None, extract, url.strip()),
+        info = await run_extractor(
+            partial(extract, url.strip()),
             timeout=15,
         )
     except Exception:

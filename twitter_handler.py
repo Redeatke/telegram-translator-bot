@@ -17,6 +17,7 @@ from typing import Optional, List, Dict, Any
 
 import httpx
 import yt_dlp
+from media_limits import run_extractor
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import ContextTypes
 
@@ -234,7 +235,6 @@ async def handle_twitter_message(update: Update, context: ContextTypes.DEFAULT_T
 
             for dl_url in yt_dlp_urls:
                 try:
-                    loop = asyncio.get_running_loop()
                     def _yt_dlp_tw(target_url=dl_url):
                         with tempfile.TemporaryDirectory() as tmp_dir:
                             out_template = os.path.join(tmp_dir, "%(id)s.%(ext)s")
@@ -253,7 +253,7 @@ async def handle_twitter_message(update: Update, context: ContextTypes.DEFAULT_T
                                         return vf.read()
                             return None
 
-                    tw_b = await loop.run_in_executor(None, _yt_dlp_tw)
+                    tw_b = await run_extractor(_yt_dlp_tw)
                     if tw_b and len(tw_b) <= max_bytes:
                         video_bytes = tw_b
                         break

@@ -101,6 +101,12 @@ def _ig_extract_product_media_with_photos(self, product_media):
 InstagramBaseIE._extract_product_media = _ig_extract_product_media_with_photos
 
 
+def _media_url(match: re.Match) -> str:
+    """Telegram also recognizes bare domains, but HTTP clients need a scheme."""
+    url = match.group(0)
+    return url if "://" in url else "https://" + url
+
+
 def sanitize_instagram_url(url: str) -> str:
     """Normalize Instagram post/reel URL to a clean canonical format without tracking queries.
 
@@ -1669,7 +1675,7 @@ async def handle_youtube_message(update: Update, context: ContextTypes.DEFAULT_T
     if not is_downloader_enabled(chat_id, "youtube"):
         return
 
-    yt_url = match.group(0)
+    yt_url = _media_url(match)
     logger.info(f"YouTube URL detected: {yt_url}")
 
     # If it's a Short, download directly without button
@@ -1856,7 +1862,7 @@ async def handle_twitch_clip_message(update: Update, context: ContextTypes.DEFAU
     if not is_downloader_enabled(chat_id, "twitch"):
         return
 
-    clip_url = match.group(0)
+    clip_url = _media_url(match)
     logger.info(f"Twitch Clip URL detected: {clip_url}")
 
     auto_dl = get_download_mode(chat_id)
@@ -2995,7 +3001,7 @@ async def handle_threads_message(update: Update, context: ContextTypes.DEFAULT_T
     match = THREADS_URL_PATTERN.search(text)
     if not match: return
     if should_skip_message(update.message): return
-    url = match.group(0)
+    url = _media_url(match)
 
     chat_id = update.effective_chat.id
     if not is_downloader_enabled(chat_id, "threads"):
@@ -3022,7 +3028,7 @@ async def handle_tiktok_message(update: Update, context: ContextTypes.DEFAULT_TY
     match = TIKTOK_URL_PATTERN.search(text)
     if not match: return
     if should_skip_message(update.message): return
-    url = match.group(0)
+    url = _media_url(match)
 
     chat_id = update.effective_chat.id
     if not is_downloader_enabled(chat_id, "tiktok"):
@@ -3079,7 +3085,7 @@ async def handle_reddit_message(update: Update, context: ContextTypes.DEFAULT_TY
     match = REDDIT_URL_PATTERN.search(text)
     if not match: return
     if should_skip_message(update.message): return
-    raw_url = match.group(0)
+    raw_url = _media_url(match)
 
     chat_id = update.effective_chat.id
     if not is_downloader_enabled(chat_id, "reddit"):
@@ -3515,7 +3521,7 @@ async def handle_linkedin_message(update: Update, context: ContextTypes.DEFAULT_
     match = LINKEDIN_URL_PATTERN.search(text)
     if not match: return
     if should_skip_message(update.message): return
-    url = match.group(0)
+    url = _media_url(match)
 
     chat_id = update.effective_chat.id
     if not is_downloader_enabled(chat_id, "linkedin"):

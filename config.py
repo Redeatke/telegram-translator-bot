@@ -851,12 +851,12 @@ TWITCH_CLIP_PATTERN = re.compile(
 )
 
 TIKTOK_URL_PATTERN = re.compile(
-    r'(?:https?://)?(?:www\.|vm\.|vt\.)?tiktok\.com/(?:@[A-Za-z0-9_.]+/video/|v/|t/)?([A-Za-z0-9_]+)',
+    r'(?:https?://)?(?:(?:www\.|m\.)?tiktok\.com/(?:@[A-Za-z0-9_.]+/video/|v/|t/)|(?:vm|vt)\.tiktok\.com/)([A-Za-z0-9_-]+)(?:\.html)?/?',
     re.IGNORECASE
 )
 
 INSTAGRAM_URL_PATTERN = re.compile(
-    r'(?:https?://)?(?:www\.)?instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)',
+    r'(?<![A-Za-z0-9_.-])(?:https?://)?(?:www\.|m\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)',
     re.IGNORECASE
 )
 
@@ -877,10 +877,10 @@ INSTAGRAM_SHARE_URL_PATTERN = re.compile(
 # Handler-routing pattern only: canonical post/reel links plus share links.
 # It has no capture groups on purpose, so nothing can mistake a share code
 # for a shortcode. It claims exactly what handle_instagram_message claims
-# (canonical: bare/www host; share: bare/www/m host), so a message this
+# (bare/www/m hosts), so a message this
 # filter takes is never dropped by the handler.
 INSTAGRAM_LINK_PATTERN = re.compile(
-    r'(?:https?://)?(?:www\.)?instagram\.com/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+'
+    r'(?<![A-Za-z0-9_.-])(?:https?://)?(?:www\.|m\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]+'
     r'|(?<![A-Za-z0-9_.-])(?:https?://)?(?:www\.|m\.)?instagram\.com/share/[A-Za-z0-9_-]+',
     re.IGNORECASE
 )
